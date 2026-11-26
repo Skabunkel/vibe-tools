@@ -419,6 +419,20 @@
     font-style: italic;
   }
 
+  .copy-btn {
+    margin-left: auto;
+    padding: 4px 12px;
+    font-size: 0.6rem;
+    background: var(--surface2);
+    color: var(--accent);
+    border: 1px solid var(--border);
+  }
+
+  .copy-btn:hover:not(:disabled) { background: var(--surface); border-color: var(--accent); }
+  .copy-btn:disabled { color: var(--muted); cursor: default; }
+  .copy-btn.ok { color: var(--success); border-color: var(--success); }
+  .copy-btn.err { color: var(--error); border-color: var(--error); }
+
   .check-legend {
     display: flex;
     gap: 16px;
@@ -537,7 +551,11 @@ Order matters — first char = 0"></textarea>
     </div>
 
     <div style="margin-top:20px;">
-      <div class="panel-label" id="output-label">Output — encoded</div>
+      <div class="panel-label">
+        <span id="output-label">Output — encoded</span>
+        <button class="btn copy-btn" id="copy-btn" onclick="copyOutput()" disabled
+          title="Copy output with groups and colors (pastes as rich text in docs, plain text elsewhere)">⧉ Copy</button>
+      </div>
       <div class="output-area" id="output-area">
         <span class="output-placeholder">Define a charset and enter data above…</span>
       </div>
@@ -1113,6 +1131,126 @@ Order matters — first char = 0"></textarea>
   }
 
   function process() {
+    runProcess();
+    updateCopyBtn();
+  }
+
+  // ── Copy output with formatting ───────────────────────────
+  // Writes text/html (inline styles, so docs/mail keep colors + font) and
+  // text/plain (keeps group separators, which manual selection skips).
+  function updateCopyBtn() {
+    const out = document.getElementById('output-area');
+    const btn = document.getElementById('copy-btn');
+    btn.disabled = !out.textContent || out.classList.contains('error') ||
+      !!out.querySelector('.output-placeholder');
+  }
+
+  function parseRgb(str) {
+    const m = str.match(/[\d.]+/g);
+    return m ? m.map(Number) : null; // [r, g, b, a?]
+  }
+
+  // Editors ignore opacity, so bake it into the color against the background.
+  function blendColor(fg, bg, opacity) {
+    const f = parseRgb(fg), b = parseRgb(bg);
+    if (!f || !b) return fg;
+    const mix = i => Math.round(f[i] * opacity + b[i] * (1 - opacity));
+    return `rgb(${mix(0)}, ${mix(1)}, ${mix(2)})`;
+  }
+
+  function buildCopyPayload(src) {
+    const rootBg = getComputedStyle(src).backgroundColor;
+    const clone = src.cloneNode(true);
+    const srcEls = [src, ...src.querySelectorAll('*')];
+    const dstEls = [clone, ...clone.querySelectorAll('*')];
+
+    srcEls.forEach((el, i) => {
+      const cs = getComputedStyle(el);
+      const d = dstEls[i];
+      d.removeAttribute('style');
+      const opacity = parseFloat(cs.opacity);
+      const color = opacity < 1 ? blendColor(cs.color, rootBg, opacity) : cs.color;
+      // Skip color when inherited unchanged — keeps the payload small
+      if (i === 0 || opacity < 1 || color !== getComputedStyle(el.parentElement).color) d.style.color = color;
+      const bg = parseRgb(cs.backgroundColor);
+      if (bg && bg.length === 4 && bg[3] > 0) d.style.backgroundColor = blendColor(cs.backgroundColor, rootBg, bg[3]);
+      else if (bg && bg.length === 3) d.style.backgroundColor = cs.backgroundColor;
+      if (cs.fontStyle !== 'normal') d.style.fontStyle = cs.fontStyle;
+      if (cs.textDecorationLine !== 'none') {
+        d.style.textDecoration = `${cs.textDecorationLine} ${cs.textDecorationStyle} ${cs.textDecorationColor}`;
+      }
+      // Outlines don't survive pasting; borders do.
+      if (cs.outlineStyle !== 'none' && parseFloat(cs.outlineWidth) > 0) {
+        d.style.border = `${cs.outlineWidth} ${cs.outlineStyle} ${cs.outlineColor}`;
+      }
+      d.removeAttribute('class');
+      d.removeAttribute('id');
+      d.removeAttribute('aria-hidden');
+    });
+
+    // Decoded text block (decode + check mode) → blank line + inline span
+    clone.querySelectorAll('div').forEach(div => {
+      const span = document.createElement('span');
+      span.style.cssText = div.style.cssText;
+      span.textContent = div.textContent;
+      div.replaceWith(document.createTextNode('\n\n'), span);
+    });
+
+    const rootCs = getComputedStyle(src);
+    const pre = document.createElement('pre');
+    pre.style.cssText = clone.style.cssText;
+    pre.style.fontFamily = rootCs.fontFamily;
+    pre.style.fontSize = rootCs.fontSize;
+    pre.style.letterSpacing = rootCs.letterSpacing;
+    pre.style.backgroundColor = rootBg;
+    pre.style.padding = '12px 14px';
+    pre.style.whiteSpace = 'pre-wrap';
+    pre.style.wordBreak = 'break-all';
+    pre.append(...clone.childNodes);
+
+    return { html: pre.outerHTML, text: pre.textContent };
+  }
+
+  async function writeClipboard(html, text) {
+    if (navigator.clipboard && window.ClipboardItem) {
+      try {
+        await navigator.clipboard.write([new ClipboardItem({
+          'text/html': new Blob([html], { type: 'text/html' }),
+          'text/plain': new Blob([text], { type: 'text/plain' }),
+        })]);
+        return;
+      } catch { /* fall through to execCommand */ }
+    }
+    const onCopy = e => {
+      e.clipboardData.setData('text/html', html);
+      e.clipboardData.setData('text/plain', text);
+      e.preventDefault();
+    };
+    document.addEventListener('copy', onCopy);
+    try {
+      if (!document.execCommand('copy')) throw new Error('copy rejected');
+    } finally {
+      document.removeEventListener('copy', onCopy);
+    }
+  }
+
+  let copyResetTimer = null;
+  async function copyOutput() {
+    const btn = document.getElementById('copy-btn');
+    const { html, text } = buildCopyPayload(document.getElementById('output-area'));
+    let ok = true;
+    try { await writeClipboard(html, text); } catch { ok = false; }
+    btn.textContent = ok ? '✓ Copied' : '✗ Copy failed';
+    btn.classList.toggle('ok', ok);
+    btn.classList.toggle('err', !ok);
+    clearTimeout(copyResetTimer);
+    copyResetTimer = setTimeout(() => {
+      btn.textContent = '⧉ Copy';
+      btn.classList.remove('ok', 'err');
+    }, 1500);
+  }
+
+  function runProcess() {
     const charset = getCharset();
     const data = document.getElementById('data-input').value;
     const out = document.getElementById('output-area');
@@ -1200,6 +1338,7 @@ Order matters — first char = 0"></textarea>
           out.className = 'output-area success';
           renderDecodeVerify(rawGroups, out, charset);
           const decodedDiv = document.createElement('div');
+          decodedDiv.className = 'decoded-text';
           decodedDiv.style.cssText = 'margin-top:12px; padding-top:12px; border-top:1px solid var(--border); color:var(--text); font-size:0.85rem;';
           decodedDiv.textContent = decoded;
           out.appendChild(decodedDiv);
